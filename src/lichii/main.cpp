@@ -9,10 +9,12 @@
 
 #include <QApplication>
 #include <QMessageBox>
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <system_error>
+#include <QApplication>
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -37,10 +39,11 @@
 #include <cstring>
 #endif
 
+#include "lichii/spotlight/startup_prompt.h"
+#include "lichii/spotlight/theme.h"
 #include "main_window.h"
 
 #ifdef _WIN32
-#include <QScreen>
 #include <windows.h>
 
 static void OverrideWindowsFont() {
@@ -53,45 +56,6 @@ static void OverrideWindowsFont() {
     }
 }
 #endif
-
-static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
-#ifdef _WIN32
-    // For Windows, we want to avoid scaling artifacts on fractional scaling ratios.
-    // This is done by setting the optimal scaling policy for the primary screen.
-
-    // Create a temporary QApplication.
-    int temp_argc = 0;
-    char** temp_argv = nullptr;
-    QApplication temp{temp_argc, temp_argv};
-
-    // Get the current screen geometry.
-    const QScreen* primary_screen = QGuiApplication::primaryScreen();
-    if (primary_screen == nullptr) {
-        return Qt::HighDpiScaleFactorRoundingPolicy::PassThrough;
-    }
-
-    const QRect screen_rect = primary_screen->geometry();
-    const qreal real_ratio = primary_screen->devicePixelRatio();
-    const qreal real_width = std::trunc(screen_rect.width() * real_ratio);
-    const qreal real_height = std::trunc(screen_rect.height() * real_ratio);
-
-    // Recommended minimum width and height for proper window fit.
-    // Any screen with a lower resolution than this will still have a scale of 1.
-    constexpr qreal minimum_width = 1350.0;
-    constexpr qreal minimum_height = 900.0;
-
-    const qreal width_ratio = std::max(1.0, real_width / minimum_width);
-    const qreal height_ratio = std::max(1.0, real_height / minimum_height);
-
-    // Get the lower of the 2 ratios and truncate, this is the maximum integer scale.
-    const qreal max_ratio = std::trunc(std::min(width_ratio, height_ratio));
-    return max_ratio > real_ratio ? Qt::HighDpiScaleFactorRoundingPolicy::Round
-                                  : Qt::HighDpiScaleFactorRoundingPolicy::Floor;
-#else
-    // Other OSes should be better than Windows at fractional scaling.
-    return Qt::HighDpiScaleFactorRoundingPolicy::PassThrough;
-#endif
-}
 
 #ifdef HORTENSIA_PGO_GENERATE
 // PGO training build: write the profile next to hortensia.exe every 30 seconds, so a crash or a
@@ -246,9 +210,6 @@ int main(int argc, char* argv[]) {
     QGuiApplication::setDesktopFileName(QStringLiteral("io.github.justr4mzi.hortensia"));
 #endif
 
-    auto rounding_policy = GetHighDpiRoundingPolicy();
-    QApplication::setHighDpiScaleFactorRoundingPolicy(rounding_policy);
-
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     // Disables the "?" button on all dialogs. Disabled by default on Qt6.
     QCoreApplication::setAttribute(Qt::AA_DisableWindowContextHelpButton);
@@ -274,6 +235,7 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
     OverrideWindowsFont();
 #endif
+    Spotlight::LoadFonts();
 
     // Workaround for QTBUG-85409, for Suzhou numerals the number 1 is actually \u3021
     // so we can see if we get \u3008 instead
@@ -297,8 +259,9 @@ int main(int argc, char* argv[]) {
                     &MainWindow::OnAppFocusStateChanged);
         return app.exec();
     } catch (const std::exception& exception) {
-        QMessageBox::critical(nullptr, QObject::tr("Lichii startup stopped"),
-                              QString::fromUtf8(exception.what()));
+        Spotlight::StartupPrompt::Notify(nullptr, Spotlight::StartupPrompt::Tone::Error,
+                                         QObject::tr("Lichii startup stopped"),
+                                         QString::fromUtf8(exception.what()));
         return EXIT_FAILURE;
     }
 }
