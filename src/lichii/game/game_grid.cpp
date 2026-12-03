@@ -8,7 +8,6 @@
 #include "lichii/game/game_card.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/spotlight/nextendo_live.h"
-#include "qt_common/config/uisettings.h"
 
 GameGrid::GameGrid(QWidget* parent, Mode mode_)
     : QListView(parent), m_gameCard(new GameCard(this)), mode(mode_) {
@@ -37,8 +36,15 @@ GameGrid::GameGrid(QWidget* parent, Mode mode_)
 }
 
 void GameGrid::UpdateIconSize() {
-    setGridSize(m_gameCard->UpdateSize(mode == Mode::Carousel ? viewport()->height() : 0));
+    const QSize cell = m_gameCard->UpdateSize(viewport()->size(), mode == Mode::Carousel);
+    if (gridSize() != cell) {
+        setGridSize(cell);
+    }
     viewport()->update();
+}
+
+void GameGrid::SetFolderRow(bool shown) {
+    m_gameCard->SetFolderRow(shown);
 }
 
 QModelIndex GameGrid::indexAt(const QPoint& point) const {
@@ -79,7 +85,7 @@ bool GameGrid::viewportEvent(QEvent* event) {
         const auto* help = static_cast<QHelpEvent*>(event);
         const QModelIndex index = indexAt(help->pos());
         const QString tip = index.isValid()
-                                ? m_gameCard->OnlineToolTip(help->pos(), visualRect(index), index)
+                                ? m_gameCard->ToolTip(help->pos(), visualRect(index), index)
                                 : QString{};
         if (tip.isEmpty()) {
             QToolTip::hideText();
@@ -116,6 +122,7 @@ void GameGrid::paintEvent(QPaintEvent* event) {
 
 void GameGrid::resizeEvent(QResizeEvent* event) {
     QListView::resizeEvent(event);
+    UpdateIconSize();
     ClipUnderHeader();
 }
 
@@ -137,7 +144,6 @@ void GameGrid::ClipUnderHeader() {
 void GameGrid::mousePressEvent(QMouseEvent* event) {
     const auto index = indexAt(event->pos());
     if (event->button() == Qt::LeftButton && index.isValid() &&
-        UISettings::values.game_cover_size.GetValue() >= 64 &&
         m_gameCard->PlayRect(visualRect(index)).contains(event->pos())) {
         pending_play = index;
     }

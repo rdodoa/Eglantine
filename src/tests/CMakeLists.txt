@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
+    lichii_cmd/key_script.cpp
     video_core/vulkan_overlay_filter.cpp
     video_core/vulkan_pipeline_cache_save_oom.cpp
     video_core/vk_shader_pool_reuse.cpp
@@ -52,6 +53,7 @@ add_executable(tests
     core/nx2_thread_stats.cpp
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
+    core/nx2_bug_bundle_order.cpp
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
@@ -85,6 +87,7 @@ add_executable(tests
     video_core/padded_square.cpp
     audio_core/batch_decoder.cpp
     audio_core/adpcm_decode.cpp
+    audio_core/resample.cpp
     audio_core/microphone.cpp
     audio_core/hardware_audio_codec.cpp
     core/gpu_dirty_memory.cpp
@@ -97,6 +100,7 @@ add_executable(tests
     core/builtin_patches.cpp
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
+    core/error_applet_code.cpp
     core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
@@ -104,6 +108,7 @@ add_executable(tests
     video_core/ampere_fast_fusion_logged.cpp
     video_core/fast_fusion_surface_store.cpp
     video_core/fast_fusion_byte_store.cpp
+    video_core/typeless_read_format.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/global_memory_coherence.cpp
     video_core/storage_buffer_pointer_tracking.cpp
@@ -111,6 +116,7 @@ add_executable(tests
     video_core/storage_buffer_control_flow.cpp
     video_core/conditional_barrier.cpp
     video_core/warp_shared_order.cpp
+    video_core/shared_memory_bounds.cpp
     video_core/far_plane_position.cpp
     video_core/storage_buffer_shared_tracking.cpp
     core/nup_validation.cpp
@@ -120,6 +126,7 @@ add_executable(tests
     frontend_common/nx_archive.cpp
     core/vfs_vector.cpp
     core/vfs_real.cpp
+    core/vfs_file_flush.cpp
     core/kip_ini.cpp
     core/add_on_application_id.cpp
     core/ncz_cache.cpp
@@ -226,6 +233,7 @@ add_executable(tests
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vk_staging_buffer_entries.cpp
+    video_core/vk_staging_buffer_pool.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -309,11 +317,13 @@ add_executable(tests
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
+    core/bsd_nosf_nomem_ipc.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
     core/nifm_request.cpp
     core/prepo_async_context.cpp
+    core/acc_licence_kind_async.cpp
     core/cmif_out_buffer.cpp
     core/time_zone_fallback.cpp
     video_core/memory_tracker.cpp
@@ -367,6 +377,13 @@ target_link_libraries(tests PRIVATE common core audio_core input_common video_co
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
 
+add_executable(room_enet_tests core/room_enet.cpp)
+target_link_libraries(room_enet_tests PRIVATE enet::enet Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
+if (SOLARIS)
+    target_link_libraries(room_enet_tests PRIVATE socket nsl)
+endif()
+add_test(NAME room_enet_tests COMMAND room_enet_tests)
+
 add_executable(ncz_tests
     core/ncz_cache.cpp
     core/ncz_decompressor.cpp
@@ -401,8 +418,9 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
 if (TARGET dynarmic::dynarmic)
-    target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
-        core/jit_vector_round_int16.cpp core/window_trace.cpp)
+    target_sources(tests PRIVATE core/jit_block_links.cpp core/jit_codegen_options.cpp
+        core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_vector_round_int16.cpp
+        core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 endif()
 
@@ -569,6 +587,7 @@ if (NOT ANDROID)
 
     add_executable(config_tests
         common/first_run_config.cpp
+        common/online_speed.cpp
         common/recommended_settings.cpp
         common/resolution_scaling.cpp
         ../frontend_common/profile_import.cpp

@@ -5,6 +5,7 @@
 #include <tuple>
 
 #include <QActionGroup>
+#include <QCoreApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
@@ -20,17 +21,23 @@ namespace Spotlight {
 
 namespace {
 
-class SortButton final : public QAbstractButton {
+class LibraryMenuButton final : public QAbstractButton {
 public:
-    explicit SortButton(QWidget* parent) : QAbstractButton(parent) {
+    LibraryMenuButton(QStringView icon_name, QWidget* parent)
+        : QAbstractButton(parent), glyph(icon_name) {
         setFixedHeight(34);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         setFont(Font(13, 600));
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
     }
 
     QSize sizeHint() const override {
-        return {fontMetrics().horizontalAdvance(text()) + 69, 34};
+        return {fontMetrics().horizontalAdvance(text()) + 77, 34};
+    }
+
+    QSize minimumSizeHint() const override {
+        return {48, 34};
     }
 
     void SetOpen(bool open_) {
@@ -46,14 +53,18 @@ protected:
         painter.setBrush(underMouse() || open ? Color::ControlHover() : Color::Ink(0x24, 0x14));
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 17, 17);
         const auto ratio = devicePixelRatioF();
-        painter.drawPixmap(12, 10, IconPixmap(u"sort-ascending", 15, Color::Text(), ratio));
+        const bool icon_only = width() < 100;
+        painter.drawPixmap(icon_only ? 8 : 12, 10, IconPixmap(glyph, 15, Color::Text(), ratio));
         painter.drawPixmap(
-            width() - 26, 10,
+            width() - (icon_only ? 22 : 26), 10,
             IconPixmap(open ? u"caret-up" : u"caret-down", 14, Color::TextSecondary(), ratio));
+        if (icon_only) {
+            return;
+        }
         painter.setPen(Color::Text());
         painter.setFont(font());
         painter.drawText(QRect(35, 0, width() - 69, height()), Qt::AlignVCenter | Qt::AlignLeft,
-                         text());
+                         fontMetrics().elidedText(text(), Qt::ElideRight, width() - 69));
     }
 
     void enterEvent(QEnterEvent*) override {
@@ -64,10 +75,22 @@ protected:
     }
 
 private:
+    QStringView glyph;
     bool open = false;
 };
 
+void AttachMenu(LibraryMenuButton* button, QMenu* menu) {
+    QObject::connect(menu, &QMenu::aboutToShow, button, [button] { button->SetOpen(true); });
+    QObject::connect(menu, &QMenu::aboutToHide, button, [button] { button->SetOpen(false); });
+    QObject::connect(button, &QAbstractButton::clicked, menu, [button, menu] {
+        menu->popup(button->mapToGlobal(
+            QPoint(button->width() - menu->sizeHint().width(), button->height() + 5)));
+    });
+}
+
 class ViewButtons final : public QWidget {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::ViewButtons)
+
 public:
     ViewButtons(QAction* grid, QAction* list, QWidget* parent) : QWidget(parent) {
         setFixedSize(72, 34);
@@ -111,8 +134,8 @@ protected:
 
 } // namespace
 
-LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QWidget* parent)
-    : QWidget(parent), count(new QLabel(this)), sort(new SortButton(this)),
+LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, QWidget* parent)
+    : QWidget(parent), count(new QLabel(this)), sort(new LibraryMenuButton(u"sort-ascending", this)),
       sort_choices(new QActionGroup(this)) {
     setObjectName(QStringLiteral("spotlightLibraryHeader"));
     auto* row = new QHBoxLayout(this);
@@ -150,13 +173,14 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QWidget* parent)
         sort_choices->addAction(choice);
         connect(choice, &QAction::triggered, this, [this, key] { emit SortChanged(key); });
     }
-    auto* sort_button = static_cast<SortButton*>(sort);
-    connect(menu, &QMenu::aboutToShow, sort, [sort_button] { sort_button->SetOpen(true); });
-    connect(menu, &QMenu::aboutToHide, sort, [sort_button] { sort_button->SetOpen(false); });
-    connect(sort, &QAbstractButton::clicked, menu, [this, menu] {
-        menu->popup(sort->mapToGlobal(
-            QPoint(sort->width() - menu->sizeHint().width(), sort->height() + 5)));
-    });
+    AttachMenu(static_cast<LibraryMenuButton*>(sort), menu);
+    auto* size_button = new LibraryMenuButton(u"image", this);
+    size_button->setObjectName(QStringLiteral("spotlightArtworkSize"));
+    size_button->setText(tr("Artwork size"));
+    size_button->setAccessibleName(tr("Artwork size"));
+    size_button->setToolTip(tr("Change artwork size for this library view"));
+    AttachMenu(size_button, artwork_size);
+    row->addWidget(size_button);
     row->addWidget(new ViewButtons(grid, list, this));
 }
 
