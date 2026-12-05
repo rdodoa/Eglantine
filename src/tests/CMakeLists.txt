@@ -49,6 +49,7 @@ add_executable(tests
     core/general_channel.cpp
     core/home_menu.cpp
     core/window_system.cpp
+    core/applet_system_data.cpp
     core/native_home_bootstrap.cpp
     core/kernel_finish_termination.cpp
     core/nx2_thread_stats.cpp
@@ -207,6 +208,8 @@ add_executable(tests
     video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/joycon2_pair.cpp
+    hid_core/jcms.cpp
+    hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
     common/flat_allocator.cpp
