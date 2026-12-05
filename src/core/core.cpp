@@ -909,7 +909,7 @@ bool System::GetNVDECActive() {
 }
 
 void System::InitializeDebugger() {
-    impl->InitializeDebugger(*this, Settings::values.gdbstub_port.GetValue());
+    impl->InitializeDebugger(*this, Settings::GdbStubPort());
 }
 
 SystemResultStatus System::InitializeForGpuReplay(Frontend::EmuWindow& emu_window,
@@ -1251,7 +1251,7 @@ bool System::IsMulticore() const {
 }
 
 bool System::DebuggerEnabled() const {
-    return Settings::values.use_gdbstub.GetValue();
+    return Settings::IsGdbStubEnabled();
 }
 
 Core::Debugger& System::GetDebugger() {
