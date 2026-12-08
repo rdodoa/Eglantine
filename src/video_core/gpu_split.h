@@ -766,6 +766,22 @@ public:
             wake.notify_one();
         }
     }
+    /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
+    /// while also signaling GPURender's flush hook when active.
+    void RequestBackQuiet() {
+        if (render_flush_active.load(std::memory_order_acquire)) {
+            render_flush_requested.store(true, std::memory_order_seq_cst);
+            if (render_sleeping.load(std::memory_order_seq_cst)) {
+                render_wake.fetch_add(1, std::memory_order_seq_cst);
+                render_wake.notify_one();
+            }
+        }
+        hook_requested.store(true, std::memory_order_seq_cst);
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
+    }
 
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
     /// Vulkan). Called by the front between commands.
@@ -896,6 +912,17 @@ public:
         entry[0] = static_cast<u64>(Kind::AddInstances) | (u64{count} << 32);
         Commit(1);
         NoteWrites(Writes::Noted);
+    }
+
+    /// Direct Maxwell3D bind_groups[stage].raw_config write (skips CallMethod/ProcessShadowRam).
+    void CbBind(Tegra::Engines::EngineInterface* engine, u32 stage, u32 value, bool anywhere) {
+        SelectEngine(engine);
+        u64* const entry = Reserve(1);
+        entry[0] = static_cast<u64>(Kind::CbBind) | (u64{stage & 0xff} << 8) | (u64{value} << 32);
+        Commit(1);
+        if (anywhere) {
+            NoteCacheWrite();
+        }
     }
 
     /// A Maxwell3D state register write (not in execution_mask) from the front, shadow RAM
@@ -1047,7 +1074,7 @@ public:
             return;
         }
         Count(g_acquire_stats.settles);
-        RequestIdleHook();
+        RequestBackQuiet();
     }
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();
@@ -1153,9 +1180,9 @@ public:
     /// every write sent there, shader stores included, and each landed. None, with `why`, where
     /// queued work may still change it or acquires read it elsewhere. Every release the front did
     /// not note must have landed for either. Sends the state writes gathered so far first.
-    [[nodiscard]] std::optional<SettledWord> SettledWordAt(const Tegra::MemoryManager& memory,
-                                                           GPUVAddr address, u64 device_address,
-                                                           AcquireUnsettled& why);
+    [[nodiscard]] std::optional<SettledWord> SettledWordAt(
+        const Tegra::MemoryManager& memory, GPUVAddr address, u64 device_address,
+        AcquireUnsettled& why, std::optional<u32>* cache_only_value = nullptr);
     /// A release just sent writes `size` bytes from `device_address` that the front does not
     /// value (a report's timestamp, a mirrored release): noted word by word as unknown, so that
     /// nothing takes memory there for what the back finds until they landed.
@@ -1301,6 +1328,7 @@ private:
                       ///< dirty flags; then (method | value << 32) per write (StateWrite)
         CbData,       ///< Bits 16-31 slot mask, 32-63 word count; words 1-2 last word idx per slot;
                       ///< then count u32 constant buffer words (CbDataWrite)
+        CbBind,       ///< Bits 8-15 stage, 32-63 raw_config (Maxwell3D BindConstBufferFast)
         AddInstances, ///< Bits 32-63 count: coalesced draw.begin(Subsequent) increments
     };
     static constexpr u64 IsLast = 1 << 4;

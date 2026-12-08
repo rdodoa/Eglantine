@@ -2288,6 +2288,14 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
                 if (!cbuf.enabled || cbuf.address == 0 || cbuf.size == 0) {
                     continue;
                 }
+                if (cbuf.size <= Core::DEVICE_PAGESIZE - (cbuf.address & Core::DEVICE_PAGEMASK))
+                    [[likely]] {
+                    if (const auto device_addr = gpu_memory->GpuToCpuAddress(cbuf.address);
+                        device_addr && slots.Owes(*device_addr, cbuf.size)) {
+                        return true;
+                    }
+                    continue;
+                }
                 for (const auto& [device_addr, size] :
                      gpu_memory->GetSubmappedDeviceRange(cbuf.address, cbuf.size)) {
                     if (slots.Owes(device_addr, size)) {
@@ -4240,6 +4248,16 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
                                              VideoCommon::ObtainBufferOperation::DoNothing));
         }
     });
+    bool any_target = false;
+    for (const auto& [buffer, offset] : targets) {
+        if (buffer != nullptr) {
+            any_target = true;
+            break;
+        }
+    }
+    if (!any_target) {
+        return;
+    }
     u64 total_size = 0;
     for (const PayloadSync& sync : syncs) {
         total_size += sync.size;
@@ -4343,21 +4361,12 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
         const u64 size = wide ? 16 : 4;
         auto& split = GpuSplit::Get();
         VideoCommon::Nx2FastDraw::NoteSync();
-        const bool post_behind = split.Guarding() && split.Posts(GpuSplit::PostedOp::PayloadWrite);
-        const auto where = post_behind ? GpuSplit::PayloadWrite::Posted
-                           : split.Guarding() ? GpuSplit::PayloadWrite::LentBehind
+        const auto where = split.Guarding() ? GpuSplit::PayloadWrite::LentBehind
                            : VideoCore::ReadDownloadsMayCover(*cpu_addr, size)
                                ? GpuSplit::PayloadWrite::LentDownload
                                : GpuSplit::PayloadWrite::OnBack;
         split.NotePayloadOnBack(where);
-        if (where == GpuSplit::PayloadWrite::Posted) {
-            split.MarkGuestWrite();
-            split.PostOp(GpuSplit::PostedOp::PayloadWrite,
-                         [this, gpu_addr, cpu_addr = *cpu_addr, payload, wide, mirrored] {
-                             query_cache.WriteImmediate(gpu_addr, cpu_addr, payload, wide,
-                                                        mirrored);
-                         });
-        } else if (where != GpuSplit::PayloadWrite::OnBack) {
+        if (where != GpuSplit::PayloadWrite::OnBack) {
             split.LendRender(
                 [&] { query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored); });
         } else {
@@ -4585,7 +4594,7 @@ bool RasterizerVulkan::Nx2LandOwedWord(DAddr device_addr, u32 value, u32 real) {
     // (EDEN_NX2_RENDER_LIST_WORDS_E) as a draw's cached writes: the buffer half there, the rest
     // lent or posted.
     const std::array<std::pair<DAddr, std::size_t>, 1> written{{{device_addr, sizeof(u32)}}};
-    InnerInvalidation(written);
+    InvalidateInlineData(written);
     return true;
 }
 
@@ -5147,7 +5156,20 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
     if (!buffer_half_only) {
         RENDER_LEND(InnerInvalidation(sequences))
     }
-    InvalidateCachedWrites(sequences, false, buffer_half_only);
+    InvalidateCachedWrites(sequences, false, buffer_half_only, true);
+}
+
+void RasterizerVulkan::InvalidateInlineData(
+    std::span<const std::pair<DAddr, std::size_t>> sequences) {
+    const bool buffer_half_only =
+        VideoCommon::GpuSplit::InvalidatesOnBack() &&
+        BackTakesInvalidation(sequences, VideoCommon::GpuSplit::InvalSite::Draw,
+                              VideoCommon::CacheType::TextureCache |
+                                  VideoCommon::CacheType::QueryCache);
+    if (!buffer_half_only) {
+        RENDER_LEND(InvalidateInlineData(sequences))
+    }
+    InvalidateCachedWrites(sequences, false, buffer_half_only, false);
 }
 
 void RasterizerVulkan::InvalidateConstantBufferData(
@@ -5161,12 +5183,12 @@ void RasterizerVulkan::InvalidateConstantBufferData(
     if (!buffer_half_only) {
         RENDER_LEND(InvalidateConstantBufferData(sequences))
     }
-    InvalidateCachedWrites(sequences, true, buffer_half_only);
+    InvalidateCachedWrites(sequences, true, buffer_half_only, true);
 }
 
 void RasterizerVulkan::InvalidateCachedWrites(
     std::span<const std::pair<DAddr, std::size_t>> sequences, bool constant_buffer_data,
-    bool buffer_half_only) {
+    bool buffer_half_only, bool allow_skip) {
     // The GPU's own cached writes (constant buffer data, every draw): most land where no image,
     // query or shader was ever registered, which page_filter tells without the caches' locks.
     const auto any = [&](const VideoCommon::PageFilter& filter) {
@@ -5192,7 +5214,7 @@ void RasterizerVulkan::InvalidateCachedWrites(
             texture_cache.WriteMemory(addr, size);
         }
     }
-    if (Settings::SkipCpuInnerInvalidation()) {
+    if (allow_skip && Settings::SkipCpuInnerInvalidation()) {
         return;
     }
     // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
@@ -6304,8 +6326,6 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 
 void RasterizerVulkan::TickFrameRender() {
     frame_dump.TickFrame();
-    oot_back_camera_area = 0;
-    oot_back_actor_captured = false;
     ++render_trace_frame;
     render_trace_draws = 0;
     render_trace_clears = 0;
@@ -6374,7 +6394,13 @@ void RasterizerVulkan::TickFrameRender() {
     scheduler.JoinRecorders();
 }
 
+void RasterizerVulkan::OnBackFrameBoundary() {
+    oot_back_camera_area = 0;
+    oot_back_actor_captured = false;
+}
+
 void RasterizerVulkan::TickFrameBackFull() {
+    OnBackFrameBoundary();
     VideoCommon::GpuSplit::CheckParked(VideoCommon::GpuSplit::Unparked::FrameTick);
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
@@ -6627,7 +6653,12 @@ bool RasterizerVulkan::PostInlineToMemory(GPUVAddr address, size_t copy_size,
     if (!cpu_addr || pipeline_cache.page_filter.Any(*cpu_addr, copy_size)) {
         return false;
     }
-    TraceInlineToMemory(address, copy_size, memory, cpu_addr);
+    static const bool inline_trace_active =
+        std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr ||
+        std::getenv("EDEN_NX2_SEM_WATCH") != nullptr;
+    if (inline_trace_active) [[unlikely]] {
+        TraceInlineToMemory(address, copy_size, memory, cpu_addr);
+    }
     if (copy_size <= Core::DEVICE_PAGESIZE - (address & Core::DEVICE_PAGEMASK)) [[likely]] {
         gpu_memory->WriteBlockUnsafeSinglePage(address, *cpu_addr, memory.data(), copy_size);
     } else {
@@ -6669,7 +6700,12 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
     }
     RENDER_LEND(AccelerateInlineToMemory(address, copy_size, memory))
     auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
-    TraceInlineToMemory(address, copy_size, memory, cpu_addr);
+    static const bool inline_trace_active =
+        std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr ||
+        std::getenv("EDEN_NX2_SEM_WATCH") != nullptr;
+    if (inline_trace_active) [[unlikely]] {
+        TraceInlineToMemory(address, copy_size, memory, cpu_addr);
+    }
     if (!cpu_addr) [[unlikely]] {
         gpu_memory->WriteBlock(address, memory.data(), copy_size);
         return;

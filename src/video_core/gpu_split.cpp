@@ -615,7 +615,7 @@ void GpuSplit::Drain(DrainSite site) {
                 return;
             }
             if (!hook_asked) {
-                RequestIdleHook();
+                RequestBackQuiet();
                 hook_asked = true;
             }
             if (spins < 16384) {
@@ -793,9 +793,9 @@ bool GpuSplit::SyncpointIncrementLanded(u32 id) const {
     return id < NumTrackedSyncpoints && InMemory(syncpoint_writes[id]);
 }
 
-std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::MemoryManager& memory,
-                                                             GPUVAddr address, u64 device_address,
-                                                             AcquireUnsettled& why) {
+std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
+    const Tegra::MemoryManager& memory, GPUVAddr address, u64 device_address,
+    AcquireUnsettled& why, std::optional<u32>* cache_only_value) {
     // Unaligned, it reads part of two words, neither of which a note names (NoteSemaphoreWrite).
     if (device_address % sizeof(u32) != 0) {
         why = AcquireUnsettled::Unknown;
@@ -816,10 +816,13 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
         return std::nullopt;
     }
     FlushState();
-    // Shader stores are placed nowhere, and the back marks the pages they write GPU-written only
-    // as it runs them (NoteCacheWrite): each one sent may write the word.
-    const u64 others =
-        (std::max)(OtherWritesTarget(memory, address), (std::min)(last_any_write, write_position));
+    const u64 other_target = OtherWritesTarget(memory, address);
+    // Dedicated NVN2 queue semaphore first-pages are written by host/engine releases and the CPU,
+    // not shader stores (Writes::Caches); if a shader ever does write one, Nx2MayBeGpuWritten
+    // catches it below.
+    const bool queue_semaphore_page = Tegra::Nx2InSemaphoreFirstPage(address);
+    const u64 any_target =
+        queue_semaphore_page ? other_target : (std::min)(last_any_write, write_position);
     auto queued = QueuedSemaphoreWriteAt(device_address);
     if (diverted) {
         if (const auto mirrored = QueuedMirrorSemaphoreWriteAt(device_address)) {
@@ -842,8 +845,21 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
         return std::nullopt;
     }
     // Read after Ran: the back marks the pages its stores wrote before it stores its position.
-    if ((queued ? queued->position < others : !Ran(others)) ||
-        Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32))) {
+    const bool other_unsettled = queued ? queued->position < other_target : !Ran(other_target);
+    const bool any_unsettled = queued ? queued->position < any_target : !Ran(any_target);
+    const bool gpu_written = Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32));
+    if (other_unsettled || any_unsettled || gpu_written) {
+        if (cache_only_value != nullptr && !other_unsettled && !gpu_written && any_unsettled &&
+            (!queued || !queued->fenced)) {
+            if (queued) {
+                *cache_only_value = queued->payload;
+            } else {
+                const u32 guest = memory.Read<u32>(address);
+                if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
+                    *cache_only_value = shadow.Read(device_address, guest).value_or(guest);
+                }
+            }
+        }
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
@@ -1572,6 +1588,13 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
                                     reinterpret_cast<const u32*>(entry + 3), count);
         return 3 + (count + 1) / 2;
     }
+    case Kind::CbBind: {
+        const u32 stage = static_cast<u32>((head >> 8) & 0xff);
+        const u32 value = static_cast<u32>(head >> 32);
+        static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+            ->BindConstBufferFast(*system, stage, value);
+        return 1;
+    }
     case Kind::AddInstances: {
         using Tegra::Engines::Maxwell3D;
         const u32 count = static_cast<u32>(head >> 32);
@@ -2198,6 +2221,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             ++render_overlap_entries;
         }
         u32 batch_entries = 0;
+        u64 notified_wait_target = ~u64{0};
         while (read_position != available) {
             const size_t index = read_position & RingMask;
             back_entry_start = read_position;
@@ -2235,6 +2259,14 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 size = 3 + (count + 1) / 2;
                 break;
             }
+            case Kind::CbBind: {
+                const u32 stage = static_cast<u32>((head >> 8) & 0xff);
+                const u32 value = static_cast<u32>(head >> 32);
+                static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                    ->BindConstBufferFast(*system, stage, value);
+                size = 1;
+                break;
+            }
             default:
                 size = Execute(entry, std::min<u64>(available - read_position, RingWords - index));
                 break;
@@ -2248,11 +2280,15 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 hook_requested.store(false, std::memory_order_seq_cst);
                 idle_hook(idle_argument);
             }
-            // Hand ring space back now and then while working through a long batch, and at once
-            // when the front waits for this position (WaitForWriters).
-            if ((read_position - last_store >= 4096 ||
-                 read_position >= wait_target.load(std::memory_order_relaxed)) &&
+            // Hand ring space back now and then while working through a long batch, and once
+            // when the front waits for a target position (WaitForWriters).
+            const u64 wt = wait_target.load(std::memory_order_relaxed);
+            const bool hit_wait_target = wt != notified_wait_target && read_position >= wt;
+            if ((read_position - last_store >= 4096 || hit_wait_target) &&
                 read_position != available) {
+                if (hit_wait_target) {
+                    notified_wait_target = wt;
+                }
                 SealFencedEntries(read_position);
                 consumed.store(read_position, std::memory_order_seq_cst);
                 if (two_positions) {
