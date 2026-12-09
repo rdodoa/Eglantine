@@ -67,6 +67,8 @@ public:
         }
     }
 
+    [[nodiscard]] static bool DeviceSupportsRenderFollower(const Device& device);
+
     [[nodiscard]] bool RenderRecordersEnabled() const {
         return render_recorders;
     }
